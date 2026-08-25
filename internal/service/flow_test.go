@@ -574,3 +574,49 @@ func TestConcurrentOfflineConfirmationIsIdempotent(t *testing.T) {
 		t.Fatalf("successful confirmations=%d, raised=%d, donation ledger entries=%d", successes, project.RaisedCents, incomeCount)
 	}
 }
+
+// TestChangePasswordCancelledBeforeStartRevertsAllChanges reproduces the
+// reported bug: when the client cancels the request before ChangePassword
+// begins its work, the call previously returned <nil> while still landing
+// the new password and invalidating every session. Now an already-cancelled
+// context must short-circuit before any credential or session mutation.
+func TestChangePasswordCancelledBeforeStartRevertsAllChanges(t *testing.T) {
+	now := time.Date(2026, 8, 21, 22, 0, 0, 0, time.UTC)
+	svc, st, hasher := testEnv(t, now)
+	ctx := context.Background()
+	donor := mustUser(t, st, hasher, "cancelpw", "pass123", model.RoleDonor)
+
+	// A second active session that must survive a cancelled change-password.
+	otherToken, err := svc.Auth.sessions.Create(donor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	err = svc.User.ChangePassword(cancelledCtx, donor, otherToken, model.ChangePasswordRequest{
+		OldPassword: "pass123",
+		NewPassword: "newpass123",
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("ChangePassword error=%v, want context.Canceled", err)
+	}
+
+	// Password must be unchanged: old password still verifies, new one must not.
+	persisted, err := st.GetUserByID(ctx, donor.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasher.Verify("pass123", persisted.PasswordSalt, persisted.PasswordHash, persisted.Iterations) {
+		t.Fatal("old password no longer verifies; password was mutated despite cancellation")
+	}
+	if hasher.Verify("newpass123", persisted.PasswordSalt, persisted.PasswordHash, persisted.Iterations) {
+		t.Fatal("new password verifies; password was mutated despite cancellation")
+	}
+
+	// The pre-existing session must still be valid: cancellation must not
+	// have invalidated any sessions.
+	if _, err := svc.Auth.sessions.Get(otherToken); err != nil {
+		t.Fatalf("existing session was invalidated despite cancellation: %v", err)
+	}
+}

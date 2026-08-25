@@ -47,6 +47,14 @@ func (s *UserService) UpdateProfile(ctx context.Context, actor model.User, req m
 }
 
 func (s *UserService) ChangePassword(ctx context.Context, actor model.User, token string, req model.ChangePasswordRequest) error {
+	// Honour an already-cancelled request before touching credentials or session
+	// state. Password hashing and the in-memory store ignore ctx, so without
+	// this guard a client that cancels mid-request would still see the new
+	// password land and every existing session get invalidated, while the call
+	// returned nil instead of context.Canceled.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !s.hasher.Verify(req.OldPassword, actor.PasswordSalt, actor.PasswordHash, actor.Iterations) {
 		return model.ErrInvalidCredentials
 	}
